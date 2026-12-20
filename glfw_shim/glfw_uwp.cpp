@@ -803,7 +803,7 @@ static int ReadEnvInt(const wchar_t* name, int def, int lo, int hi) {
 }
 
 static double KeyRepeatDelayMs() {
-    static const double d = ReadEnvInt(L"MC_KEY_REPEAT_DELAY_MS", 100, 1, 2000);
+    static const double d = ReadEnvInt(L"MC_KEY_REPEAT_DELAY_MS", 1, 1, 2000);
     return d;
 }
 static double KeyRepeatIntervalMs() {
@@ -814,10 +814,8 @@ static bool KeyRepeatEnabled() {
     return !EnvFlagDisabled(L"MC_SYNTH_KEY_REPEAT");
 }
 static bool KeyRepeats(int key) {
-    // modifiers and lock keys don't repeat
-    return !((key >= GLFW_KEY_LEFT_SHIFT && key <= GLFW_KEY_MENU) ||
-             key == GLFW_KEY_CAPS_LOCK || key == GLFW_KEY_NUM_LOCK ||
-             key == GLFW_KEY_SCROLL_LOCK);
+    // only tab gets the synthetic repeat
+    return key == GLFW_KEY_TAB;
 }
 
 static void ClearKeyboardState() {
@@ -877,7 +875,8 @@ static void DispatchKeyEvent(VirtualKey virtualKey, const CorePhysicalKeyStatus&
     if (glfwKey == GLFW_KEY_UNKNOWN) return;
     glfwKey = DisambiguateLeftRightKey(virtualKey, status, glfwKey);
 
-    const bool synth = KeyRepeatEnabled();
+        const bool synth = KeyRepeatEnabled() && KeyRepeats(glfwKey);
+    if (action == GLFW_PRESS && !status.WasKeyDown) g_last_pressed_key = glfwKey;
     if (synth && action == GLFW_PRESS && status.WasKeyDown) return; // drop OS repeat
 
     const int glfwAction = (!synth && action == GLFW_PRESS && status.WasKeyDown)
@@ -886,7 +885,6 @@ static void DispatchKeyEvent(VirtualKey virtualKey, const CorePhysicalKeyStatus&
 
     if (synth && glfwKey >= 0 && glfwKey < 512) {
         if (action == GLFW_PRESS && KeyRepeats(glfwKey)) {
-            g_last_pressed_key = glfwKey;
             g_key_char[glfwKey] = 0;
             g_key_scancode[glfwKey] = (int)status.ScanCode;
             g_key_next_repeat[glfwKey] = NowMs() + KeyRepeatDelayMs();
@@ -915,7 +913,7 @@ static void EmitChar(unsigned int codepoint) {
 static void DispatchCharEvent(unsigned int codepoint, bool osRepeat) {
     if (!CoreWindowAcceptsInput()) return;
     if (codepoint == 0) return;
-    if (KeyRepeatEnabled()) {
+    if (KeyRepeatEnabled() && g_last_pressed_key == GLFW_KEY_TAB) {
         if (osRepeat) return;   // drop OS repeated chars
         if (g_last_pressed_key >= 0 && g_last_pressed_key < 512 &&
             g_key_next_repeat[g_last_pressed_key] != 0) {
