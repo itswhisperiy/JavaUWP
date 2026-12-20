@@ -803,7 +803,7 @@ static int ReadEnvInt(const wchar_t* name, int def, int lo, int hi) {
 }
 
 static double KeyRepeatDelayMs() {
-    static const double d = ReadEnvInt(L"MC_KEY_REPEAT_DELAY_MS", 1, 1, 2000);
+    static const double d = ReadEnvInt(L"MC_KEY_REPEAT_DELAY_MS", 100, 1, 2000);
     return d;
 }
 static double KeyRepeatIntervalMs() {
