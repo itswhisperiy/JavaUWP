@@ -777,8 +777,53 @@ static bool UpdatePhysicalKeyState(int key, int action) {
     return previous != g_key_state[key];
 }
 
+// ---------------------------------------------------------------------------
+// synthetic key repeat (like: xset r rate <delay_ms> <rate_hz>)
+// ---------------------------------------------------------------------------
+static double g_key_next_repeat[512] = {};   // 0 = not armed
+static int    g_key_scancode[512]    = {};
+static unsigned int g_key_char[512]  = {};   // codepoint to repeat for each key
+static int g_last_pressed_key = -1;
+
+static double NowMs() {
+    static LARGE_INTEGER f = {};
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    LARGE_INTEGER n; QueryPerformanceCounter(&n);
+    return (double)n.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+static int ReadEnvInt(const wchar_t* name, int def, int lo, int hi) {
+    wchar_t t[16] = {};
+    DWORD len = GetEnvironmentVariableW(name, t, 16);
+    if (len == 0 || len >= 16) return def;
+    wchar_t* end = nullptr;
+    long v = wcstol(t, &end, 10);
+    if (end == t || *end != 0 || v < lo || v > hi) return def;
+    return (int)v;
+}
+
+static double KeyRepeatDelayMs() {
+    static const double d = ReadEnvInt(L"MC_KEY_REPEAT_DELAY_MS", 1, 1, 2000);
+    return d;
+}
+static double KeyRepeatIntervalMs() {
+    static const double i = 1000.0 / ReadEnvInt(L"MC_KEY_REPEAT_RATE", 1000, 1, 1000);
+    return i;
+}
+static bool KeyRepeatEnabled() {
+    return !EnvFlagDisabled(L"MC_SYNTH_KEY_REPEAT");
+}
+static bool KeyRepeats(int key) {
+    // modifiers and lock keys don't repeat
+    return !((key >= GLFW_KEY_LEFT_SHIFT && key <= GLFW_KEY_MENU) ||
+             key == GLFW_KEY_CAPS_LOCK || key == GLFW_KEY_NUM_LOCK ||
+             key == GLFW_KEY_SCROLL_LOCK);
+}
+
 static void ClearKeyboardState() {
     ZeroMemory(g_physical_key_state, sizeof(g_physical_key_state));
+    ZeroMemory(g_key_next_repeat, sizeof(g_key_next_repeat));
+    ZeroMemory(g_key_char, sizeof(g_key_char));
     for (int key = 0; key < (int)sizeof(g_key_state); ++key) {
         g_key_state[key] = g_controller_key_state[key] ? GLFW_PRESS : GLFW_RELEASE;
     }
@@ -832,8 +877,25 @@ static void DispatchKeyEvent(VirtualKey virtualKey, const CorePhysicalKeyStatus&
     if (glfwKey == GLFW_KEY_UNKNOWN) return;
     glfwKey = DisambiguateLeftRightKey(virtualKey, status, glfwKey);
 
-    const int glfwAction = (action == GLFW_PRESS && status.WasKeyDown) ? GLFW_REPEAT : action;
+    const bool synth = KeyRepeatEnabled();
+    if (synth && action == GLFW_PRESS && status.WasKeyDown) return; // drop OS repeat
+
+    const int glfwAction = (!synth && action == GLFW_PRESS && status.WasKeyDown)
+        ? GLFW_REPEAT : action;
     const bool effectiveStateChanged = UpdatePhysicalKeyState(glfwKey, glfwAction);
+
+    if (synth && glfwKey >= 0 && glfwKey < 512) {
+        if (action == GLFW_PRESS && KeyRepeats(glfwKey)) {
+            g_last_pressed_key = glfwKey;
+            g_key_char[glfwKey] = 0;
+            g_key_scancode[glfwKey] = (int)status.ScanCode;
+            g_key_next_repeat[glfwKey] = NowMs() + KeyRepeatDelayMs();
+        } else if (action == GLFW_RELEASE) {
+            g_key_next_repeat[glfwKey] = 0;
+            g_key_char[glfwKey] = 0;
+        }
+    }
+
     const int mods = CurrentGlfwMods();
     if (g_key_log_count < 24) {
         ++g_key_log_count;
@@ -845,15 +907,22 @@ static void DispatchKeyEvent(VirtualKey virtualKey, const CorePhysicalKeyStatus&
     }
 }
 
-static void DispatchCharEvent(unsigned int codepoint) {
+static void EmitChar(unsigned int codepoint) {
+    if (g_char_cb) g_char_cb((GLFWwindow*)&g_fake_window, codepoint);
+    if (g_charmods_cb) g_charmods_cb((GLFWwindow*)&g_fake_window, codepoint, CurrentGlfwMods());
+}
+
+static void DispatchCharEvent(unsigned int codepoint, bool osRepeat) {
     if (!CoreWindowAcceptsInput()) return;
     if (codepoint == 0) return;
-    if (g_char_cb) {
-        g_char_cb((GLFWwindow*)&g_fake_window, codepoint);
+    if (KeyRepeatEnabled()) {
+        if (osRepeat) return;   // drop OS repeated chars
+        if (g_last_pressed_key >= 0 && g_last_pressed_key < 512 &&
+            g_key_next_repeat[g_last_pressed_key] != 0) {
+            g_key_char[g_last_pressed_key] = codepoint;   // remember for the pump
+        }
     }
-    if (g_charmods_cb) {
-        g_charmods_cb((GLFWwindow*)&g_fake_window, codepoint, CurrentGlfwMods());
-    }
+    EmitChar(codepoint);
 }
 
 static constexpr int BANDIT_KEYBOARD_MULTILINE = 1;
@@ -1548,12 +1617,14 @@ static bool InstallKeyboardHooks() {
         [](ICoreWindow*, ICharacterReceivedEventArgs* args) -> HRESULT {
             if (!args) return S_OK;
             UINT32 codepoint = 0;
+            CorePhysicalKeyStatus cstatus = {};
             args->get_KeyCode(&codepoint);
+            args->get_KeyStatus(&cstatus);
             if (BanditKeyboardCapturesInput()) {
                 MarkBanditKeyboardEventHandled(args);
                 return S_OK;
             }
-            DispatchCharEvent(codepoint);
+            DispatchCharEvent(codepoint, cstatus.WasKeyDown);
             return S_OK;
         });
 
@@ -2440,6 +2511,8 @@ extern "C" __declspec(dllexport) void glfwTerminate(void) {
     ZeroMemory(g_key_state, sizeof(g_key_state));
     ZeroMemory(g_physical_key_state, sizeof(g_physical_key_state));
     ZeroMemory(g_controller_key_state, sizeof(g_controller_key_state));
+    ZeroMemory(g_key_next_repeat, sizeof(g_key_next_repeat));
+    ZeroMemory(g_key_char, sizeof(g_key_char));
     g_haveGameInputPollCache = false;
     g_lastGameInputPollMs = 0;
     if (!wglb::Destroy()) return;
@@ -2674,6 +2747,27 @@ extern "C" __declspec(dllexport) unsigned int* glfwGetPreeditCandidate(GLFWwindo
     return nullptr;
 }
 
+// emits synthetic GLFW_REPEAT key events (and repeated characters) for held keys
+static void PumpKeyRepeat() {
+    if (!KeyRepeatEnabled()) return;
+    if (BanditKeyboardCapturesInput() || !CoreWindowAcceptsInput()) {
+        ZeroMemory(g_key_next_repeat, sizeof(g_key_next_repeat));
+        return;
+    }
+    const double now = NowMs();
+    for (int k = 0; k < 512; ++k) {
+        if (g_key_next_repeat[k] == 0) continue;
+        if (!g_physical_key_state[k]) { g_key_next_repeat[k] = 0; continue; }
+        if (now < g_key_next_repeat[k]) continue;
+        g_key_next_repeat[k] = now + KeyRepeatIntervalMs();
+        if (g_key_cb) {
+            g_key_cb((GLFWwindow*)&g_fake_window, k, g_key_scancode[k],
+                     GLFW_REPEAT, CurrentGlfwMods());
+        }
+        if (g_key_char[k]) EmitChar(g_key_char[k]);
+    }
+}
+
 extern "C" __declspec(dllexport) void glfwPollEvents(void) {
     if (g_poll_log_count < 8) {
         ++g_poll_log_count;
@@ -2699,6 +2793,7 @@ extern "C" __declspec(dllexport) void glfwPollEvents(void) {
             ShimLog("Skipping ProcessEvents off dispatcher thread hr=0x%08X access=%d", accessHr, hasDispatcherAccess ? 1 : 0);
         }
     }
+    PumpKeyRepeat();
     PollGameInputGamepad(true);
     RefreshWindowMetrics(true);
 }
